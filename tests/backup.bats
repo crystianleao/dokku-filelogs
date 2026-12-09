@@ -15,9 +15,10 @@ setup() {
 
   local cred="$FILELOGS_CONFIG_ROOT/backup/credentials"
   [ -f "$cred" ]
-  # Mode check (portable: ls -l).
+  # GNU first: on Linux `stat -f` is "filesystem info" and exits 0 with
+  # garbage instead of failing over.
   local mode
-  mode=$(stat -f %Lp "$cred" 2>/dev/null || stat -c %a "$cred")
+  mode=$(stat -c %a "$cred" 2>/dev/null || stat -f %Lp "$cred")
   [ "$mode" = "600" ]
 
   grep -q "AWS_ACCESS_KEY_ID=AKIATEST" "$cred"
