@@ -16,9 +16,9 @@ cmd_backup() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --bucket)    bucket="${2:-}"; shift 2 ;;
+      --bucket)    filelogs_require_flag_value "$1" "$#"; bucket="$2"; shift 2 ;;
       --bucket=*)  bucket="${1#*=}"; shift ;;
-      --prefix)    prefix="${2:-}"; shift 2 ;;
+      --prefix)    filelogs_require_flag_value "$1" "$#"; prefix="$2"; shift 2 ;;
       --prefix=*)  prefix="${1#*=}"; shift ;;
       --all)       target="--all"; shift ;;
       -*)          echo "unknown flag: $1" >&2; exit 1 ;;
@@ -44,6 +44,11 @@ cmd_backup() {
   if [[ -z "$bucket" ]]; then
     echo "no bucket specified. Pass --bucket <name> or set a default with 'backup-schedule'." >&2
     exit 1
+  fi
+
+  filelogs_validate_backup_bucket "$bucket"
+  if [[ -n "$prefix" ]]; then
+    filelogs_validate_backup_prefix "$prefix"
   fi
 
   filelogs_backup_check_deps

@@ -2,14 +2,36 @@
 set -eo pipefail
 [[ $DOKKU_TRACE ]] && set -x
 
+PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=config
+source "$PLUGIN_ROOT/config"
+
+# `dokku plugin:uninstall <name>` runs `plugn trigger uninstall <name>`,
+# which executes this script in EVERY enabled plugin. Only act when the
+# plugin being removed is this one; otherwise uninstalling e.g. redis
+# would silently take the GC timer and the backup sudoers down with it.
+PLUGIN_NAME="$(basename "$PLUGIN_ROOT")"
+if [[ "${1:-}" != "$PLUGIN_NAME" ]]; then
+  exit 0
+fi
+
+# Overridable for tests.
+SYSTEMD_DIR="${FILELOGS_SYSTEMD_DIR:-/etc/systemd/system}"
+SUDOERS_FILE="${FILELOGS_SUDOERS_FILE:-/etc/sudoers.d/dokku-${PLUGIN_COMMAND_PREFIX}}"
+
 if command -v systemctl >/dev/null 2>&1; then
   systemctl disable --now dokku-filelogs.timer 2>/dev/null || true
-  rm -f /etc/systemd/system/dokku-filelogs.timer
-  rm -f /etc/systemd/system/dokku-filelogs.service
+  rm -f "$SYSTEMD_DIR/dokku-filelogs.timer"
+  rm -f "$SYSTEMD_DIR/dokku-filelogs.service"
   systemctl daemon-reload || true
 fi
 
-# Drop the sudoers whitelist installed for backup-schedule.
-rm -f /etc/sudoers.d/dokku-filelogs
+# The backup cron would keep firing a command that no longer exists.
+rm -f "$FILELOGS_CRON_FILE"
 
-echo "-----> filelogs uninstalled (log files under /var/log/dokku/apps left intact)"
+# Drop the sudoers whitelist installed for backup-schedule.
+rm -f "$SUDOERS_FILE"
+
+echo "-----> filelogs uninstalled (log files under $FILELOGS_LOG_ROOT left intact)"
+echo "       NOTE: apps that were enabled still have a file vector-sink set and keep"
+echo "       writing there with no GC. Clear it with 'dokku logs:unset <app> vector-sink'."

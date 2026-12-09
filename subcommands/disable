@@ -23,7 +23,8 @@ cmd_disable() {
     dokku logs:set "$app" vector-sink ""
   fi
 
-  rm -f "$FILELOGS_CONFIG_ROOT/apps/$app/enabled"
+  rm -f "$FILELOGS_CONFIG_ROOT/apps/$app/enabled" \
+        "$FILELOGS_CONFIG_ROOT/apps/$app/applied-rotation"
   echo "-----> filelogs disabled for $app (files kept at $FILELOGS_LOG_ROOT/$app)"
 }
 

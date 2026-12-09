@@ -20,13 +20,47 @@ filelogs_rotation_pattern() {
 }
 
 filelogs_current_log_name() {
-  # Basename of the file Vector is currently writing for <app>.
+  # Basename of the file Vector is currently writing for <app>. Follows
+  # the rotation that was last *applied* to Vector, not the configured
+  # one: a config change only reaches Vector on the next `enable`.
   local app="$1" rotation
-  rotation=$(filelogs_get_value "$app" rotation)
+  rotation=$(filelogs_applied_rotation "$app")
   case "$rotation" in
     hourly) echo "$(filelogs_current_hour).log" ;;
     *)      echo "$(filelogs_today).log" ;;
   esac
+}
+
+filelogs_applied_rotation() {
+  # Rotation baked into the vector-sink DSN at the last `enable`. Falls
+  # back to the configured value for apps enabled before this was
+  # recorded. Always returns 0.
+  local app="$1" val
+  val=$(filelogs_get_raw "$app" applied-rotation)
+  if [[ -n "$val" ]]; then
+    echo "$val"
+    return 0
+  fi
+  filelogs_get_value "$app" rotation
+}
+
+filelogs_is_safe_app_name() {
+  # Guards every path built from a trigger argument. Dokku validates app
+  # names itself; this is the last line of defense before mv / rm -rf.
+  local app="$1"
+  case "$app" in
+    "" | . | .. | */* | -*) return 1 ;;
+  esac
+  return 0
+}
+
+filelogs_require_flag_value() {
+  # Usage: filelogs_require_flag_value "$1" "$#"  (inside an arg loop)
+  # `shift 2` on a trailing flag fails under `set -e` with no message.
+  if (( $2 < 2 )); then
+    echo "missing value for $1" >&2
+    exit 1
+  fi
 }
 
 filelogs_is_valid_key() {
@@ -49,10 +83,10 @@ filelogs_validate_value() {
   local key="$1" val="$2"
   case "$key" in
     retention-days)
-      [[ "$val" =~ ^[0-9]+$ ]] || { echo "retention-days must be integer" >&2; return 1; }
+      [[ "$val" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "retention-days must be integer (no leading zeros)" >&2; return 1; }
       ;;
     max-app-bytes | max-total-bytes)
-      [[ "$val" =~ ^[0-9]+[KkMmGg]?$ ]] || { echo "$key must be bytes or N[K|M|G]" >&2; return 1; }
+      [[ "$val" =~ ^(0|[1-9][0-9]*)[KkMmGg]?$ ]] || { echo "$key must be bytes or N[K|M|G] (no leading zeros)" >&2; return 1; }
       ;;
     format)
       case "$val" in
@@ -64,7 +98,7 @@ filelogs_validate_value() {
       [[ "$val" == "true" || "$val" == "false" ]] || { echo "$key must be true|false" >&2; return 1; }
       ;;
     min-free-disk-percent)
-      if ! [[ "$val" =~ ^[0-9]+$ ]] || (( val < 0 || val > 100 )); then
+      if ! [[ "$val" =~ ^(0|[1-9][0-9]*)$ ]] || (( val > 100 )); then
         echo "min-free-disk-percent must be integer 0-100" >&2
         return 1
       fi
@@ -78,8 +112,8 @@ filelogs_validate_value() {
         || { echo "backup-exclude must be true|false" >&2; return 1; }
       ;;
     max-current-log-bytes)
-      [[ "$val" =~ ^[0-9]+[KkMmGg]?$ ]] \
-        || { echo "max-current-log-bytes must be bytes or N[K|M|G]" >&2; return 1; }
+      [[ "$val" =~ ^(0|[1-9][0-9]*)[KkMmGg]?$ ]] \
+        || { echo "max-current-log-bytes must be bytes or N[K|M|G] (no leading zeros)" >&2; return 1; }
       ;;
     pressure-auto-downgrade)
       [[ "$val" == "true" || "$val" == "false" ]] \
@@ -153,20 +187,30 @@ filelogs_set_value() {
 }
 
 filelogs_human_to_bytes() {
+  # `10#` forces base 10: a stored "09G" must not be parsed as (invalid)
+  # octal and take the whole GC run down with it.
   local v="$1"
   case "$v" in
-    *G|*g) echo $(( ${v%[Gg]} * 1024 * 1024 * 1024 )) ;;
-    *M|*m) echo $(( ${v%[Mm]} * 1024 * 1024 )) ;;
-    *K|*k) echo $(( ${v%[Kk]} * 1024 )) ;;
-    *)     echo "$v" ;;
+    *G|*g) echo $(( 10#${v%[Gg]} * 1024 * 1024 * 1024 )) ;;
+    *M|*m) echo $(( 10#${v%[Mm]} * 1024 * 1024 )) ;;
+    *K|*k) echo $(( 10#${v%[Kk]} * 1024 )) ;;
+    *)
+      if [[ "$v" =~ ^[0-9]+$ ]]; then
+        echo $(( 10#$v ))
+      else
+        echo "$v"
+      fi
+      ;;
   esac
 }
 
 filelogs_bytes_to_human() {
+  # awk does the formatting under LC_ALL=C: bash's printf %f parses and
+  # prints with LC_NUMERIC, which breaks on comma-decimal locales.
   local b="$1"
-  if   (( b >= 1073741824 )); then printf '%.2fG\n' "$(awk "BEGIN{print $b/1073741824}")"
-  elif (( b >= 1048576   )); then printf '%.2fM\n' "$(awk "BEGIN{print $b/1048576}")"
-  elif (( b >= 1024      )); then printf '%.2fK\n' "$(awk "BEGIN{print $b/1024}")"
+  if   (( b >= 1073741824 )); then LC_ALL=C awk -v b="$b" 'BEGIN{printf "%.2fG\n", b/1073741824}'
+  elif (( b >= 1048576   )); then LC_ALL=C awk -v b="$b" 'BEGIN{printf "%.2fM\n", b/1048576}'
+  elif (( b >= 1024      )); then LC_ALL=C awk -v b="$b" 'BEGIN{printf "%.2fK\n", b/1024}'
   else                             printf '%dB\n' "$b"
   fi
 }
@@ -182,6 +226,23 @@ filelogs_dir_bytes() {
     kb=$(du -sk "$d" | cut -f1)
     echo $(( kb * 1024 ))
   fi
+}
+
+filelogs_move_app_dir() {
+  # Move <src> to <dst>. If <dst> already exists (auto-enable creates the
+  # new app's dirs during apps:rename, before the rename triggers), merge
+  # into it instead of nesting; entries from <src> win.
+  local src="$1" dst="$2" entry
+  [[ -d "$src" ]] || return 0
+  if [[ ! -e "$dst" ]]; then
+    mv "$src" "$dst"
+    return 0
+  fi
+  for entry in "$src"/* "$src"/.[!.]*; do
+    [[ -e "$entry" ]] || continue
+    mv -f "$entry" "$dst/"
+  done
+  rmdir "$src"
 }
 
 filelogs_app_is_enabled() {
@@ -434,6 +495,32 @@ filelogs_backup_check_auth() {
   fi
 }
 
+filelogs_validate_backup_bucket() {
+  # Bucket and prefix end up on a root-owned /etc/cron.d line, so they
+  # are held to a strict charset: no whitespace, `%` (cron's newline),
+  # quotes or shell metacharacters.
+  if ! [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "invalid bucket name (allowed: letters, digits, '.', '_', '-')" >&2
+    return 1
+  fi
+}
+
+filelogs_validate_backup_prefix() {
+  if ! [[ "$1" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+    echo "invalid prefix (allowed: letters, digits, '.', '_', '-', '/')" >&2
+    return 1
+  fi
+}
+
+filelogs_validate_cron_schedule() {
+  # Exactly five fields on a single line, cron field characters only.
+  local field='[A-Za-z0-9*/,-]+'
+  if ! [[ "$1" =~ ^$field([[:blank:]]+$field){4}$ ]]; then
+    echo "invalid cron expression (expected 5 fields): '$1'" >&2
+    return 1
+  fi
+}
+
 filelogs_list_backup_candidates() {
   local d
   [[ -d "$FILELOGS_LOG_ROOT" ]] || return 0
@@ -441,7 +528,7 @@ filelogs_list_backup_candidates() {
     [[ -d "$d" ]] || continue
     local app
     app=$(basename "$d")
-    if [[ "$(filelogs_get_raw "$app" backup-exclude)" == "true" ]]; then
+    if [[ "$(filelogs_get_value "$app" backup-exclude)" == "true" ]]; then
       continue
     fi
     echo "$app"
@@ -458,10 +545,15 @@ filelogs_backup_sync_app() {
   #
   # `--exclude "*" --include "*.log.gz"` ensures the currently-open
   # `.log` (mutable, being written by Vector) is never uploaded
-  # mid-write. Only rotated files reach S3.
+  # mid-write. Only rotated files reach S3. Apps with compress=false
+  # never produce a .log.gz, so their closed `.log` files are included
+  # too, minus both possible current names.
   local app="$1" bucket="$2" prefix="$3"
   local src="$FILELOGS_LOG_ROOT/$app"
-  [[ -d "$src" ]] || return 0
+  if [[ ! -d "$src" ]]; then
+    echo "no log directory for app '$app' ($src)" >&2
+    return 1
+  fi
 
   local dest="s3://$bucket"
   [[ -n "$prefix" ]] && dest="$dest/$prefix"
@@ -488,6 +580,13 @@ filelogs_backup_sync_app() {
     s3 sync /data "$dest"
     --exclude '*' --include '*.log.gz'
   )
+  if [[ "$(filelogs_get_value "$app" compress)" != "true" ]]; then
+    args+=(
+      --include '*.log'
+      --exclude "$(filelogs_today).log"
+      --exclude "$(filelogs_current_hour).log"
+    )
+  fi
   if [[ -n "$endpoint" ]]; then
     args+=(--endpoint-url "$endpoint")
   fi
@@ -537,8 +636,11 @@ filelogs_vector_container_name() {
     return 0
   fi
   command -v docker >/dev/null 2>&1 || return 0
-  docker ps --format '{{.Names}}' 2>/dev/null \
-    | awk '/[Vv]ector/ {print; exit}'
+  # `-a`: a crashed Vector must be found, not reported as missing. Exact
+  # names only (compose-era `vector-vector-1`, pre-compose `vector`) so
+  # an app container such as `vector-demo.web.1` is never mistaken for it.
+  docker ps -a --format '{{.Names}}' 2>/dev/null \
+    | awk '$0 == "vector-vector-1" || $0 == "vector" {print; exit}'
   return 0
 }
 
@@ -618,18 +720,30 @@ filelogs_vector_restart() {
 filelogs_downgrade_rotation() {
   # Switch <app>'s rotation from daily to hourly, then re-issue the
   # Vector file-sink DSN so Vector drops the daily fd and opens the new
-  # hourly path. Safe to call repeatedly: no-op if already hourly or if
-  # the app is not enabled. Returns 0 on action, 1 on no-op.
+  # hourly path. Safe to call repeatedly.
+  # Returns: 0 downgraded, 1 no-op (already hourly / not enabled),
+  #          2 failure (previous rotation restored, Vector untouched).
+  # Callers run this under `||`, which disables errexit in here, so the
+  # `enable` status is checked explicitly.
   local app="$1"
-  local current
-  current=$(filelogs_get_value "$app" rotation)
+  local current prev
+  current=$(filelogs_applied_rotation "$app")
   if [[ "$current" != "daily" ]]; then
     return 1
   fi
   filelogs_app_is_enabled "$app" || return 1
 
+  prev=$(filelogs_get_raw "$app" rotation)
   filelogs_set_value "$app" rotation hourly
-  "$PLUGIN_ROOT/subcommands/enable" "$app" >&2
+  if ! "$PLUGIN_ROOT/subcommands/enable" "$app" >&2; then
+    if [[ -n "$prev" ]]; then
+      filelogs_set_value "$app" rotation "$prev"
+    else
+      rm -f "$(filelogs_config_path "$app" rotation)"
+    fi
+    echo "filelogs: ERROR rotation downgrade of $app failed; still daily" >&2
+    return 2
+  fi
   echo "filelogs: downgraded $app rotation daily -> hourly" >&2
   return 0
 }

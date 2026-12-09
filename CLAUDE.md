@@ -19,8 +19,13 @@ config                  defaults (paths, retention, caps). Space-separated
 functions               shared helpers. Safe to source multiple times.
 install / uninstall     lifecycle — install drops systemd units into
                         /etc/systemd/system/.
-post-app-create         auto-enable hook (reads global auto-enable flag).
-post-app-rename         moves log/config dirs, re-issues vector-sink.
+post-create             auto-enable hook (reads global auto-enable flag).
+                        Dokku has no `post-app-create` trigger; apps:create
+                        (and rename/clone) fire `post-create`.
+post-app-rename-setup   moves log/config dirs to the new app name. Must
+                        happen here: apps:rename destroys the old app
+                        (post-delete) BEFORE post-app-rename fires.
+post-app-rename         fallback move + re-issues vector-sink.
 post-delete             removes app log + config dirs. Guarded to only
                         delete under $FILELOGS_LOG_ROOT.
 subcommands/*           one file per `filelogs:<cmd>`. Each is executable.
@@ -92,7 +97,15 @@ Dev machine is macOS (bash 3.2, BSD find/stat/du). CI/prod is Linux
 
 - **`post-delete` must never `rm -rf` outside `$FILELOGS_LOG_ROOT`**. The
   current guard (`case "$FILELOGS_LOG_ROOT/$APP"` whitelist) is intentional.
-  If the trigger arg is empty, the script exits early.
+  If the trigger arg is empty, the script exits early. The `case` alone
+  always matches (the string starts with the root), so every trigger
+  that builds a path from an app arg also calls
+  `filelogs_is_safe_app_name` first — it rejects `.`, `..` and anything
+  containing `/`.
+- **`uninstall` must check `$1`.** `plugn trigger uninstall <name>` runs
+  the script in every enabled plugin; without the guard, uninstalling
+  any other plugin removes our timer, units and sudoers. The plugin's
+  own name is the basename of its install dir.
 - `gc.sh` must never delete a file named `$(filelogs_today).log`. Vector
   holds an open fd for it; deleting would break logging. All three GC
   loops (`gc_apply_retention`, `gc_enforce_cap`, `gc_global`) filter it.
@@ -108,8 +121,17 @@ Dev machine is macOS (bash 3.2, BSD find/stat/du). CI/prod is Linux
   downgrade**: when `pressure-auto-downgrade=true` (global, default
   `false`), the GC switches offending apps from `daily` to `hourly`,
   re-issuing `dokku logs:set vector-sink` so Vector closes the oversized
-  daily fd and opens a new hourly file. The closed daily file then
-  becomes eligible for normal compression/retention on the next tick.
+  daily fd and opens a new hourly file. The closed daily file becomes
+  eligible for compression/retention/per-app cap once it is past the
+  grace window: `gc_app` stops protecting today's daily name when the
+  app's **applied** rotation is hourly and the file's mtime is older
+  than `FILELOGS_GC_GRACE_MINUTES`. Known gap: `gc_global` and
+  `gc_disk_pressure` still exclude the daily name for every app, so
+  with `compress=false` that file is only reachable by the per-app
+  loops until midnight.
+  `filelogs_downgrade_rotation` returns 0 done / 1 no-op / 2 failed; on
+  failure it restores the previous rotation and the GC run exits
+  non-zero. Never call it with a bare `|| true`.
   Trigger points:
     - **per-app size cap:** `max-current-log-bytes` (default `500M`).
       Checked in `gc_check_current_log_size` at the start of `gc_app`.
@@ -131,9 +153,18 @@ Dev machine is macOS (bash 3.2, BSD find/stat/du). CI/prod is Linux
 - Helpers `filelogs_rotation_pattern <app>` and
   `filelogs_current_log_name <app>` centralize this mapping; do not
   scatter strftime strings across subcommands.
+- **Configured vs applied rotation.** `enable` records the rotation it
+  put in the DSN as `apps/<app>/applied-rotation` (not a user-settable
+  key). `filelogs_current_log_name` and the GC read
+  `filelogs_applied_rotation`, because a config change (notably
+  `set --global rotation`) does not reach Vector until the next
+  `enable`. `filelogs_rotation_pattern` reads the configured value —
+  it is what the next `enable` will apply.
 - GC functions protect **both** the daily and hourly current filenames
   in every exclusion, regardless of the app's configured rotation. This
-  costs nothing and makes mid-flight rotation switches safe.
+  costs nothing and makes mid-flight rotation switches safe. The single
+  exception is the closed daily file of an app whose applied rotation
+  is hourly (see Safety above).
 - `tail` accepts `--date YYYY-MM-DD` (matches daily file and all 24
   hourly files for that date) and `--at YYYY-MM-DDTHH` (exact hour).
   Sorting by filename gives chronological order because the strftime
@@ -153,7 +184,16 @@ Dev machine is macOS (bash 3.2, BSD find/stat/du). CI/prod is Linux
   `backup/bucket`, `backup/prefix`, `backup/schedule`, `backup/last-run`.
 - `backup` uses `aws s3 sync` with `--exclude "*" --include "*.log.gz"`,
   so the currently-open `.log` (mutable, being written by Vector) is
-  never uploaded mid-write. Only rotated files reach S3.
+  never uploaded mid-write. Only rotated files reach S3. Apps with
+  `compress=false` never get a `.log.gz`, so for them `*.log` is
+  included as well, with both current names (daily + hourly) excluded.
+- Backing up a named app with no log dir is an error (a typo must not
+  write `last-success`).
+- `backup-schedule` validates schedule, bucket and prefix with
+  `filelogs_validate_cron_schedule` / `_backup_bucket` /
+  `_backup_prefix` **before** persisting anything: these values are
+  written to a root-owned cron.d line, where `%` is a newline and an
+  embedded newline is a new (root) entry. Do not loosen the charsets.
 - **The AWS CLI runs inside a container, never on the host.** This
   mirrors `dokku-postgres`'s `s3backup` approach: the host only needs
   Docker (which Dokku already requires), and we don't ship a hidden
@@ -183,7 +223,9 @@ Dev machine is macOS (bash 3.2, BSD find/stat/du). CI/prod is Linux
   (`$FILELOGS_CONFIG_ROOT/backup/.TMP_CRON_FILE`) and `chmod` must use
   `644` (not `0644`) — anything else falls outside the whitelist.
 - Per-app opt-out: `dokku filelogs:set <app> backup-exclude true`.
-  `filelogs_list_backup_candidates` filters these out.
+  `filelogs_list_backup_candidates` filters these out. It reads the
+  effective value, so a global `true` excludes every app unless the app
+  sets `false`.
 - **Backup is best-effort, not required for retention.** The GC deletes
   by retention/cap regardless of backup status. Users who need
   guaranteed archival should schedule backup more frequently than
@@ -292,7 +334,12 @@ even non-exported ones. Both:
   The Vector integration is Dokku-supported; replacing it is out of scope.
 - Do not add `--force` flags that bypass the today-file protection.
 - Do not silently catch errors in GC — a broken GC that appears to
-  succeed is worse than one that loudly fails the systemd unit.
+  succeed is worse than one that loudly fails the systemd unit. Errors
+  that should not stop the remaining apps go through `gc_error`, which
+  counts them; `main` exits 1 at the end if the count is non-zero.
+- Do not put a number through bash arithmetic without `10#`, and keep
+  the no-leading-zero rule in `filelogs_validate_value`: `09` is invalid
+  octal and used to abort the whole GC run.
 - Do not add dependencies beyond `bash`, coreutils, `gzip`, `find`,
   `stat`, `du`, `systemd`. The plugin must run on a stock Dokku host.
 - Do not `chown` any path outside `$FILELOGS_LOG_ROOT` /

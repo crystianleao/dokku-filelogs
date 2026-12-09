@@ -270,3 +270,119 @@ today_log() { echo "$FILELOGS_LOG_ROOT/$1/$(filelogs_today).log"; }
   [ "$(cat "$FILELOGS_CONFIG_ROOT/apps/myapp/rotation")" = "daily" ]
   [[ "$output" != *"pressure persists"* ]]
 }
+
+@test "gc: stored leading-zero size does not abort the run" {
+  mkdir -p "$FILELOGS_LOG_ROOT/myapp"
+  filelogs_set_value myapp max-app-bytes 09G
+  local old="$FILELOGS_LOG_ROOT/myapp/2024-01-01.log"
+  echo "old data" > "$old"
+  touch_days_ago "$old" 2
+
+  run "$PLUGIN_ROOT/gc/gc.sh"
+  [ "$status" -eq 0 ]
+  [ -f "$old.gz" ]
+}
+
+@test "gc: closed daily file is reclaimed after a downgrade to hourly" {
+  mkdir -p "$FILELOGS_LOG_ROOT/myapp" "$FILELOGS_CONFIG_ROOT/apps/myapp"
+  echo 1 > "$FILELOGS_CONFIG_ROOT/apps/myapp/enabled"
+  filelogs_set_value myapp rotation hourly
+  filelogs_set_value myapp applied-rotation hourly
+  filelogs_set_value myapp retention-days 3650
+
+  # Today's daily file, last written before the grace window: Vector has
+  # moved on to hourly files and closed this one.
+  local today
+  today=$(today_log myapp)
+  echo "big" > "$today"
+  touch_days_ago "$today" 1
+
+  run "$PLUGIN_ROOT/gc/gc.sh"
+  [ "$status" -eq 0 ]
+  [ ! -f "$today" ]
+  [ -f "$today.gz" ]
+}
+
+@test "gc: daily file of an hourly app stays put inside the grace window" {
+  export FILELOGS_GC_GRACE_MINUTES=120
+  mkdir -p "$FILELOGS_LOG_ROOT/myapp" "$FILELOGS_CONFIG_ROOT/apps/myapp"
+  echo 1 > "$FILELOGS_CONFIG_ROOT/apps/myapp/enabled"
+  filelogs_set_value myapp applied-rotation hourly
+  local today
+  today=$(today_log myapp)
+  echo "just closed" > "$today"
+
+  run "$PLUGIN_ROOT/gc/gc.sh"
+  [ "$status" -eq 0 ]
+  [ -f "$today" ]
+}
+
+@test "gc: idle daily app keeps today's log even if global rotation is hourly" {
+  # Vector still holds the daily fd: the app was enabled as daily and the
+  # global default changed afterwards.
+  mkdir -p "$FILELOGS_LOG_ROOT/myapp" "$FILELOGS_CONFIG_ROOT/apps/myapp"
+  echo 1 > "$FILELOGS_CONFIG_ROOT/apps/myapp/enabled"
+  filelogs_set_value myapp applied-rotation daily
+  filelogs_set_value --global rotation hourly
+  local today
+  today=$(today_log myapp)
+  echo "quiet app" > "$today"
+  touch_days_ago "$today" 1
+
+  run "$PLUGIN_ROOT/gc/gc.sh"
+  [ "$status" -eq 0 ]
+  [ -f "$today" ]
+  [ ! -f "$today.gz" ]
+}
+
+@test "gc: failed downgrade is reported, rolled back and fails the run" {
+  mkdir -p "$FILELOGS_LOG_ROOT/myapp" "$FILELOGS_LOG_ROOT/other" \
+           "$FILELOGS_CONFIG_ROOT/apps/myapp"
+  echo 1 > "$FILELOGS_CONFIG_ROOT/apps/myapp/enabled"
+  filelogs_set_value --global pressure-auto-downgrade true
+  filelogs_set_value myapp rotation daily
+  filelogs_set_value myapp max-current-log-bytes 1K
+  dd if=/dev/zero of="$(today_log myapp)" bs=1024 count=4 >/dev/null 2>&1
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$DOKKU_STUB_DIR/dokku"
+
+  local old="$FILELOGS_LOG_ROOT/other/2024-01-01.log"
+  echo "old data" > "$old"
+  touch_days_ago "$old" 2
+
+  run "$PLUGIN_ROOT/gc/gc.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" = *"downgrade"*"failed"* ]]
+  [[ "$output" != *"downgraded myapp"* ]]
+  [ "$(cat "$FILELOGS_CONFIG_ROOT/apps/myapp/rotation")" = "daily" ]
+  # The rest of the run still happens.
+  [ -f "$old.gz" ]
+}
+
+@test "gc: compression failure fails the run instead of passing silently" {
+  mkdir -p "$FILELOGS_LOG_ROOT/myapp"
+  local old="$FILELOGS_LOG_ROOT/myapp/2024-01-01.log"
+  echo "old data" > "$old"
+  touch_days_ago "$old" 2
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$DOKKU_STUB_DIR/gzip"
+  chmod +x "$DOKKU_STUB_DIR/gzip"
+
+  run "$PLUGIN_ROOT/gc/gc.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" = *"2024-01-01.log"* ]]
+  [ -f "$old" ]
+}
+
+@test "gc: compresses a .log whose .gz name is already taken" {
+  mkdir -p "$FILELOGS_LOG_ROOT/myapp"
+  filelogs_set_value myapp retention-days 3650
+  local old="$FILELOGS_LOG_ROOT/myapp/2024-01-01.log"
+  echo "first" | gzip -c > "$old.gz"
+  echo "second" > "$old"
+  touch_days_ago "$old" 2
+
+  run "$PLUGIN_ROOT/gc/gc.sh"
+  [ "$status" -eq 0 ]
+  [ ! -f "$old" ]
+  [ "$(gunzip -c "$old.gz")" = "first" ]
+  [ "$(gunzip -c "$FILELOGS_LOG_ROOT/myapp/2024-01-01.1.log.gz")" = "second" ]
+}

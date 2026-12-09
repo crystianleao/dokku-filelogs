@@ -5,9 +5,19 @@ set -eo pipefail
 PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=config
 source "$PLUGIN_ROOT/config"
+# shellcheck source=functions
+source "$PLUGIN_ROOT/functions"
 
 APP="${1:-}"
 [[ -z "$APP" ]] && exit 0
+
+# `..`, `.` or anything with a slash would escape the roots below; the
+# case pattern alone cannot catch that (the string always starts with
+# "$FILELOGS_LOG_ROOT/").
+if ! filelogs_is_safe_app_name "$APP"; then
+  echo "filelogs: refusing to clean up unsafe app name '$APP'" >&2
+  exit 0
+fi
 
 # Refuse to remove anything outside our log root.
 case "$FILELOGS_LOG_ROOT/$APP" in

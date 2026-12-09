@@ -15,26 +15,82 @@ source "$PLUGIN_ROOT/functions"
 # Ensures Vector has closed its file descriptor for that day.
 GRACE_MINUTES="${FILELOGS_GC_GRACE_MINUTES:-120}"
 
+# Failures that must not stop the run (other apps and the disk-pressure
+# watchdog still need their turn) are counted here; main exits non-zero
+# at the end so the systemd unit fails loudly instead of looking healthy.
+GC_ERRORS=0
+
+gc_error() {
+  echo "filelogs: ERROR $*" >&2
+  GC_ERRORS=$((GC_ERRORS + 1))
+}
+
+# Placeholder for "no daily file to protect". Never matches a real name.
+GC_NO_PROTECT=".filelogs-no-protect"
+
+gc_file_past_grace() {
+  # 0 if <file> exists and was last written more than GRACE_MINUTES ago.
+  local f="$1"
+  [[ -f "$f" ]] || return 1
+  [[ -n "$(find "$f" -mmin +"$GRACE_MINUTES" -print 2>/dev/null)" ]]
+}
+
+gc_gzip_file() {
+  # gzip refuses to overwrite. A same-named .gz exists when a day's file
+  # was closed, compressed and then reopened (rotation switched twice in
+  # one day); compress to a numbered sibling instead of failing forever.
+  local f="$1" n=1 target
+  if [[ ! -e "$f.gz" ]]; then
+    gzip -q -- "$f"
+    return
+  fi
+  while [[ -e "${f%.log}.$n.log.gz" ]]; do
+    n=$((n + 1))
+  done
+  target="${f%.log}.$n.log.gz"
+  if gzip -q -c -- "$f" > "$target"; then
+    rm -f -- "$f"
+  else
+    rm -f -- "$target"
+    return 1
+  fi
+}
+
 gc_compress_old_logs() {
   local dir="$1" today_name="$2" hour_name="$3" compress="$4"
   [[ "$compress" != "true" ]] && return 0
 
-  find "$dir" -maxdepth 1 -type f -name "*.log" \
-    ! -name "$today_name" ! -name "$hour_name" \
-    -mmin +"$GRACE_MINUTES" -print0 2>/dev/null \
-    | while IFS= read -r -d '' f; do
-        gzip -q -- "$f" || true
-      done
+  local f
+  while IFS= read -r -d '' f; do
+    if ! gc_gzip_file "$f"; then
+      gc_error "failed to compress $f"
+    fi
+  done < <(find "$dir" -maxdepth 1 -type f -name "*.log" \
+             ! -name "$today_name" ! -name "$hour_name" \
+             -mmin +"$GRACE_MINUTES" -print0)
 }
 
 gc_apply_retention() {
   local dir="$1" today_name="$2" hour_name="$3" retention="$4"
 
   # Older than retention: delete both .log and .log.gz, skip today.
-  find "$dir" -maxdepth 1 -type f \
-    \( -name "*.log" -o -name "*.log.gz" \) \
-    ! -name "$today_name" ! -name "$hour_name" \
-    -mtime +"$retention" -delete 2>/dev/null || true
+  if ! find "$dir" -maxdepth 1 -type f \
+       \( -name "*.log" -o -name "*.log.gz" \) \
+       ! -name "$today_name" ! -name "$hour_name" \
+       -mtime +"$retention" -delete; then
+    gc_error "retention sweep failed in $dir"
+  fi
+}
+
+gc_try_downgrade() {
+  # filelogs_downgrade_rotation: 0 done, 1 no-op, 2 failed. Only a real
+  # failure counts as an error.
+  local app="$1" rc=0
+  filelogs_downgrade_rotation "$app" || rc=$?
+  if (( rc == 2 )); then
+    GC_ERRORS=$((GC_ERRORS + 1))
+  fi
+  return 0
 }
 
 # Delete oldest rotated files until $1 (dir) is <= $2 (max bytes).
@@ -60,7 +116,8 @@ gc_check_current_log_size() {
   # Warn when the currently-open log exceeds max-current-log-bytes. If
   # pressure-auto-downgrade is true, downgrade rotation daily->hourly
   # to force Vector to close the oversized fd and open a smaller one.
-  # Next GC tick will compress the now-closed daily file.
+  # Once the closed daily file is past the grace window, gc_app stops
+  # protecting it and it is compressed / trimmed like any rotated file.
   local app="$1"
   local cap_raw cap_bytes size
   cap_raw=$(filelogs_get_value "$app" max-current-log-bytes)
@@ -76,7 +133,7 @@ gc_check_current_log_size() {
   auto=$(filelogs_get_value --global pressure-auto-downgrade)
   [[ "$auto" == "true" ]] || return 0
 
-  filelogs_downgrade_rotation "$app" || true
+  gc_try_downgrade "$app"
 }
 
 gc_app() {
@@ -90,11 +147,20 @@ gc_app() {
   gc_check_current_log_size "$app"
 
   # Protect both possible "current" names regardless of the app's
-  # rotation setting. Cheaper than reading per-app config and works
-  # uniformly for apps mid-rotation-switch.
+  # rotation setting, so mid-flight rotation switches stay safe.
   local today_name hour_name
   today_name="$(filelogs_today).log"
   hour_name="$(filelogs_current_hour).log"
+
+  # One exception: Vector was told to write hourly files (applied, not
+  # merely configured) AND today's daily file has not been written for
+  # the whole grace window. That file is closed — typically the
+  # oversized log a rotation downgrade just moved away from — and
+  # keeping it protected until midnight would defeat the downgrade.
+  if [[ "$(filelogs_applied_rotation "$app")" == "hourly" ]] \
+     && gc_file_past_grace "$dir/$today_name"; then
+    today_name="$GC_NO_PROTECT"
+  fi
 
   local retention compress max_bytes
   retention=$(filelogs_get_value "$app" retention-days)
@@ -171,7 +237,7 @@ gc_disk_pressure() {
       for d in "$FILELOGS_LOG_ROOT"/*/; do
         [[ -d "$d" ]] || continue
         app=$(basename "$d")
-        filelogs_downgrade_rotation "$app" || true
+        gc_try_downgrade "$app"
       done
     fi
   fi
@@ -190,6 +256,11 @@ main() {
 
   gc_global
   gc_disk_pressure
+
+  if (( GC_ERRORS > 0 )); then
+    echo "filelogs: gc finished with $GC_ERRORS error(s)" >&2
+    exit 1
+  fi
 }
 
 main "$@"

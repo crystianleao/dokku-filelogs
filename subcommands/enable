@@ -34,6 +34,9 @@ cmd_enable() {
   dokku logs:set "$app" vector-sink "$dsn"
 
   printf '1' > "$FILELOGS_CONFIG_ROOT/apps/$app/enabled"
+  # Record the rotation Vector was just given; filelogs_current_log_name
+  # reads this rather than the (possibly newer) configured value.
+  filelogs_set_value "$app" applied-rotation "$(filelogs_get_value "$app" rotation)"
   echo "-----> filelogs enabled for $app (sink: $dsn)"
 
   # Restart Vector so the new sink is picked up. Honors

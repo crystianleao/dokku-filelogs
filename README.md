@@ -103,7 +103,7 @@ dokku filelogs:tail my-app --date 2026-04-15
 | `filelogs:report [<app>]` | Show global or per-app configuration + current disk usage. |
 | `filelogs:gc` | Run GC immediately (bypass the 5-minute timer). |
 | `filelogs:tail <app> [--date YYYY-MM-DD] [--at YYYY-MM-DDTHH] [--lines N] [--follow]` | Tail logs. `--date` concatenates all files of that day (daily + all hourly files). `--at` reads one specific hour. Transparently reads `.log` and `.log.gz`. |
-| `filelogs:backup <app>\|--all [--bucket <b>] [--prefix <p>]` | Sync rotated logs (`.log.gz` only) to S3. Never uploads the current open file. |
+| `filelogs:backup <app>\|--all [--bucket <b>] [--prefix <p>]` | Sync rotated logs to S3 (`.log.gz`; plus closed `.log` files for apps with `compress=false`). Never uploads the current open file. Fails if the named app has no log directory. |
 | `filelogs:backup-auth <key> <secret> [region] [endpoint]` | Store S3 credentials (file mode 0600). `endpoint` enables S3-compatible backends. |
 | `filelogs:backup-deauth` | Remove stored credentials. |
 | `filelogs:backup-schedule "<cron>" --bucket <b> [--prefix <p>]` | Write `/etc/cron.d/dokku-filelogs-backup` to run `backup --all` on a cron schedule. |
@@ -119,10 +119,10 @@ dokku filelogs:tail my-app --date 2026-04-15
 | `max-total-bytes` | **global only** | `10G` | Plugin-wide cap, enforced last. |
 | `format` | per-app / global | `json` | `json` or `text`. Maps to Vector `encoding[codec]`. |
 | `compress` | per-app / global | `true` | gzip rotated (non-today) logs. |
-| `auto-enable` | **global only** | `false` | If `true`, every new app gets `filelogs:enable` on `post-app-create`. |
+| `auto-enable` | **global only** | `false` | If `true`, every new app gets `filelogs:enable` on `post-create`. |
 | `min-free-disk-percent` | **global only** | `10` | If free disk on the log volume drops below this, GC aggressively deletes rotated files (oldest first, never today's). Set to `0` to disable the watchdog. |
 | `rotation` | per-app / global | `daily` | `daily` → one file per UTC day (`YYYY-MM-DD.log`). `hourly` → one file per UTC hour (`YYYY-MM-DDTHH.log`). Use `hourly` for very chatty apps so the watchdog has finer-grained rotated files to reclaim. Changing this on an already-enabled app auto-refreshes the Vector sink. |
-| `backup-exclude` | per-app | `false` | If `true`, `filelogs:backup --all` skips this app. |
+| `backup-exclude` | per-app or global | `false` | If `true`, `filelogs:backup --all` skips this app. Set it globally to exclude every app by default and opt apps back in with a per-app `false`. |
 
 Per-app values override global values, which override built-in defaults.
 
@@ -202,9 +202,12 @@ systemd unit.
 sudo dokku plugin:uninstall filelogs
 ```
 
-This disables and removes the systemd timer. **Log files under
-`/var/log/dokku/apps` are left intact** — remove them manually if
-desired.
+This disables and removes the systemd timer, the backup cron file and
+the sudoers whitelist. **Log files under `/var/log/dokku/apps` are left
+intact** — remove them manually if desired. Apps that were enabled keep
+their file `vector-sink`; clear it with `dokku logs:unset <app>
+vector-sink` (or run `filelogs:disable <app>` before uninstalling),
+otherwise Vector keeps writing files that nothing garbage-collects.
 
 ## Development
 

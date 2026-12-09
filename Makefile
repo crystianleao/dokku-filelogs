@@ -6,7 +6,7 @@ RESULTS := $(TMP_DIR)/test-results/bats
 
 SCRIPTS := \
   commands config functions install uninstall \
-  post-app-create post-delete post-app-rename \
+  post-create post-delete post-app-rename-setup post-app-rename \
   subcommands/default subcommands/enable subcommands/disable \
   subcommands/set subcommands/report subcommands/gc subcommands/tail \
   subcommands/doctor \

@@ -130,3 +130,43 @@ setup() { setup_plugin_env; }
   [ "$status" -eq 0 ]
   [ "$(cat "$FILELOGS_CONFIG_ROOT/pressure-auto-downgrade")" = "true" ]
 }
+
+@test "set: rejects leading-zero numbers (bash would read them as octal)" {
+  run_subcommand set myapp max-app-bytes 09G
+  [ "$status" -ne 0 ]
+  run_subcommand set --global max-total-bytes 010G
+  [ "$status" -ne 0 ]
+  run_subcommand set myapp max-current-log-bytes 08M
+  [ "$status" -ne 0 ]
+  run_subcommand set --global min-free-disk-percent 08
+  [ "$status" -ne 0 ]
+  run_subcommand set myapp retention-days 09
+  [ "$status" -ne 0 ]
+  run_subcommand set myapp retention-days 0
+  [ "$status" -eq 0 ]
+}
+
+@test "set: --global rotation does not change the current log of an enabled app" {
+  source_plugin
+  run_subcommand enable myapp
+  [ "$status" -eq 0 ]
+  local before
+  before=$(filelogs_current_log_name myapp)
+
+  run_subcommand set --global rotation hourly
+  [ "$status" -eq 0 ]
+  # Vector still writes the daily file until the app is re-enabled.
+  [ "$(filelogs_current_log_name myapp)" = "$before" ]
+  [[ "$before" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\.log$ ]]
+
+  run_subcommand enable myapp
+  [[ "$(filelogs_current_log_name myapp)" =~ T[0-9]{2}\.log$ ]]
+}
+
+@test "set: per-app rotation change updates the current log name" {
+  source_plugin
+  run_subcommand enable myapp
+  run_subcommand set myapp rotation hourly
+  [ "$status" -eq 0 ]
+  [[ "$(filelogs_current_log_name myapp)" =~ T[0-9]{2}\.log$ ]]
+}

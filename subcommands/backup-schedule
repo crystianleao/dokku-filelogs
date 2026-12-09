@@ -16,9 +16,9 @@ cmd_backup_schedule() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --bucket)    bucket="${2:-}"; shift 2 ;;
+      --bucket)    filelogs_require_flag_value "$1" "$#"; bucket="$2"; shift 2 ;;
       --bucket=*)  bucket="${1#*=}"; shift ;;
-      --prefix)    prefix="${2:-}"; shift 2 ;;
+      --prefix)    filelogs_require_flag_value "$1" "$#"; prefix="$2"; shift 2 ;;
       --prefix=*)  prefix="${1#*=}"; shift ;;
       -*)          echo "unknown flag: $1" >&2; exit 1 ;;
       *)
@@ -42,17 +42,24 @@ EOF
     exit 1
   fi
 
-  # Rough crontab sanity check: five whitespace-separated fields.
-  # Accepts any field content (ranges, steps, names).
-  if ! awk 'NF != 5 {exit 1}' <<< "$schedule" >/dev/null; then
-    echo "invalid cron expression (expected 5 fields): '$schedule'" >&2
-    exit 1
+  # Everything below lands on a root-owned /etc/cron.d line: validate
+  # before anything is persisted.
+  filelogs_validate_cron_schedule "$schedule"
+  filelogs_validate_backup_bucket "$bucket"
+  if [[ -n "$prefix" ]]; then
+    filelogs_validate_backup_prefix "$prefix"
   fi
 
   filelogs_backup_check_auth
 
   filelogs_backup_set bucket "$bucket"
-  [[ -n "$prefix" ]] && filelogs_backup_set prefix "$prefix"
+  # No --prefix means "no prefix": drop any stored one, or `backup`
+  # would keep falling back to it.
+  if [[ -n "$prefix" ]]; then
+    filelogs_backup_set prefix "$prefix"
+  else
+    rm -f "$(filelogs_backup_dir)/prefix"
+  fi
   filelogs_backup_set schedule "$schedule"
 
   # /etc/cron.d on a Dokku host is root-only, but the plugin runs as the

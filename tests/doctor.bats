@@ -136,3 +136,18 @@ JSON
   [ "$status" -ne 0 ]
   [[ "$output" = *"[FAIL]"*"cron scheduled"*"credentials"* ]]
 }
+
+@test "doctor: stopped Vector container is a FAIL, not 'not found'" {
+  cat > "$DOKKU_STUB_DIR/docker" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  ps) case " $* " in *" -a "*) echo "vector-vector-1" ;; esac ;;
+  inspect) echo "exited" ;;
+esac
+STUB
+  chmod +x "$DOKKU_STUB_DIR/docker"
+  : > "$FILELOGS_VECTOR_CONFIG"
+  run_subcommand doctor
+  [ "$status" -ne 0 ]
+  [[ "$output" = *"[FAIL]"*"state 'exited'"* ]]
+}

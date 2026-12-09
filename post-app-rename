@@ -8,21 +8,19 @@ source "$PLUGIN_ROOT/config"
 # shellcheck source=functions
 source "$PLUGIN_ROOT/functions"
 
+# The dirs normally moved in post-app-rename-setup already; this is a
+# no-op then, and a fallback if that trigger did not run.
 OLD="${1:-}"
 NEW="${2:-}"
 [[ -z "$OLD" || -z "$NEW" ]] && exit 0
-
-# Move log dir
-if [[ -d "$FILELOGS_LOG_ROOT/$OLD" ]]; then
-  mv "$FILELOGS_LOG_ROOT/$OLD" "$FILELOGS_LOG_ROOT/$NEW"
+if ! filelogs_is_safe_app_name "$OLD" || ! filelogs_is_safe_app_name "$NEW"; then
+  exit 0
 fi
 
-# Move config dir
-if [[ -d "$FILELOGS_CONFIG_ROOT/apps/$OLD" ]]; then
-  mv "$FILELOGS_CONFIG_ROOT/apps/$OLD" "$FILELOGS_CONFIG_ROOT/apps/$NEW"
-fi
+filelogs_move_app_dir "$FILELOGS_LOG_ROOT/$OLD" "$FILELOGS_LOG_ROOT/$NEW"
+filelogs_move_app_dir "$FILELOGS_CONFIG_ROOT/apps/$OLD" "$FILELOGS_CONFIG_ROOT/apps/$NEW"
 
-# Re-enable so Vector sink points at new path.
+# Re-enable so the Vector sink points at the new path.
 if filelogs_app_is_enabled "$NEW"; then
   "$PLUGIN_ROOT/subcommands/enable" "$NEW" || true
 fi

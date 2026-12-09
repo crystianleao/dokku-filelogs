@@ -516,3 +516,72 @@ J
   assert_dokku_called_with "logs:set myapp vector-sink"
   assert_dokku_called_with "%25Y-%25m-%25dT%25H.log"
 }
+
+@test "human_to_bytes: leading zeros are decimal, not octal" {
+  run filelogs_human_to_bytes 09G
+  [ "$status" -eq 0 ]
+  [ "$output" = "9663676416" ]
+  run filelogs_human_to_bytes 010K
+  [ "$output" = "10240" ]
+  run filelogs_human_to_bytes 08
+  [ "$output" = "8" ]
+}
+
+@test "bytes_to_human: output does not depend on LC_NUMERIC" {
+  # No `grep -q`: it exits early and, under pipefail, SIGPIPEs `locale`.
+  if ! locale -a 2>/dev/null | grep -x 'pt_BR.UTF-8' >/dev/null; then
+    skip "pt_BR.UTF-8 locale not installed"
+  fi
+  run env LC_ALL=pt_BR.UTF-8 bash -c \
+    'source "$PLUGIN_ROOT/config"; source "$PLUGIN_ROOT/functions"; filelogs_bytes_to_human 1610612736'
+  [ "$status" -eq 0 ]
+  [ "$output" = "1.50G" ]
+}
+
+write_docker_ps_stub() {
+  # `docker ps` (running only) vs `docker ps -a` (all); inspect -> exited.
+  cat > "$DOKKU_STUB_DIR/docker" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  ps)
+    echo "vector-demo.web.1"
+    case " $* " in *" -a "*) echo "vector-vector-1" ;; esac
+    ;;
+  inspect) echo "exited" ;;
+esac
+STUB
+  chmod +x "$DOKKU_STUB_DIR/docker"
+}
+
+@test "vector_container_name: finds a stopped Vector, ignores app containers" {
+  write_docker_ps_stub
+  run filelogs_vector_container_name
+  [ "$output" = "vector-vector-1" ]
+}
+
+@test "vector_status: stopped Vector reports exited, not missing" {
+  write_docker_ps_stub
+  run filelogs_vector_status
+  [ "$output" = "exited" ]
+}
+
+@test "list_backup_candidates: global backup-exclude applies, per-app overrides" {
+  mkdir -p "$FILELOGS_LOG_ROOT/a" "$FILELOGS_LOG_ROOT/b"
+  filelogs_set_value --global backup-exclude true
+  filelogs_set_value b backup-exclude false
+  run filelogs_list_backup_candidates
+  [ "$output" = "b" ]
+}
+
+@test "downgrade_rotation: failed enable restores rotation and returns 2" {
+  mkdir -p "$FILELOGS_CONFIG_ROOT/apps/myapp"
+  echo 1 > "$FILELOGS_CONFIG_ROOT/apps/myapp/enabled"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$DOKKU_STUB_DIR/dokku"
+
+  local rc=0
+  filelogs_downgrade_rotation myapp || rc=$?
+  [ "$rc" -eq 2 ]
+  # No per-app override existed before, so none may be left behind.
+  [ ! -f "$FILELOGS_CONFIG_ROOT/apps/myapp/rotation" ]
+  [[ "$(filelogs_current_log_name myapp)" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\.log$ ]]
+}

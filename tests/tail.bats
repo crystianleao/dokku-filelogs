@@ -178,3 +178,12 @@ EOF
   [ "$status" -eq 0 ]
   [ -z "$output" ]
 }
+
+@test "tail: flag without a value explains itself" {
+  run_subcommand tail myapp --lines
+  [ "$status" -ne 0 ]
+  [[ "$output" = *"missing value for --lines"* ]]
+  run_subcommand tail myapp --date
+  [ "$status" -ne 0 ]
+  [[ "$output" = *"missing value for --date"* ]]
+}

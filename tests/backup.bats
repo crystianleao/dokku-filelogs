@@ -277,3 +277,77 @@ STUB
   run_subcommand set myapp backup-exclude maybe
   [ "$status" -ne 0 ]
 }
+
+# --- regression: review findings ---------------------------------------------
+
+@test "backup-schedule: rejects values that would alter the cron line" {
+  run_subcommand backup-auth k s
+  run_subcommand backup-schedule "0 3 * * *" --bucket b --prefix 'logs/%Y'
+  [ "$status" -ne 0 ]
+  run_subcommand backup-schedule "0 3 * * *" --bucket $'b\n* * * * * root touch /tmp/x'
+  [ "$status" -ne 0 ]
+  run_subcommand backup-schedule "0 3 * * *" --bucket 'b; rm -rf x'
+  [ "$status" -ne 0 ]
+  run_subcommand backup-schedule $'0 3 * * *\n1 2 3 4 5' --bucket b
+  [ "$status" -ne 0 ]
+  run_subcommand backup-schedule "0 3 * * %" --bucket b
+  [ "$status" -ne 0 ]
+  [ ! -f "$FILELOGS_CRON_FILE" ]
+}
+
+@test "backup-schedule: accepts ranges, steps, names and nested prefixes" {
+  run_subcommand backup-auth k s
+  run_subcommand backup-schedule "*/15 0-6,12 * jan-mar mon" --bucket my.logs-1 --prefix prod/eu_1
+  [ "$status" -eq 0 ]
+  grep -q -- "--bucket my.logs-1 --prefix prod/eu_1 --all" "$FILELOGS_CRON_FILE"
+}
+
+@test "backup-schedule: re-scheduling without --prefix clears the stored prefix" {
+  run_subcommand backup-auth k s
+  mkdir -p "$FILELOGS_LOG_ROOT/myapp"
+  run_subcommand backup-schedule "0 3 * * *" --bucket old --prefix prod
+  run_subcommand backup-schedule "0 3 * * *" --bucket new
+  [ "$status" -eq 0 ]
+
+  run_subcommand backup --all --bucket new
+  [ "$status" -eq 0 ]
+  assert_docker_called_with "s3://new/myapp/"
+  refute_docker_called_with "s3://new/prod/"
+}
+
+@test "backup: compress=false app uploads closed .log files, never the open one" {
+  run_subcommand backup-auth k s
+  mkdir -p "$FILELOGS_LOG_ROOT/myapp"
+  filelogs_set_value myapp compress false
+
+  run_subcommand backup myapp --bucket b
+  [ "$status" -eq 0 ]
+  assert_docker_called_with "--include *.log --exclude $(filelogs_today).log --exclude $(filelogs_current_hour).log"
+}
+
+@test "backup: compress=true app still uploads only .log.gz" {
+  run_subcommand backup-auth k s
+  mkdir -p "$FILELOGS_LOG_ROOT/myapp"
+  run_subcommand backup myapp --bucket b
+  [ "$status" -eq 0 ]
+  refute_docker_called_with "--include *.log "
+}
+
+@test "backup: unknown app fails and does not record a success" {
+  run_subcommand backup-auth k s
+  run_subcommand backup tyop --bucket b
+  [ "$status" -ne 0 ]
+  [[ "$output" = *"tyop"* ]]
+  [ ! -f "$FILELOGS_CONFIG_ROOT/backup/last-success" ]
+  [ -z "$(docker_sync_calls)" ]
+}
+
+@test "backup: flag without a value explains itself" {
+  run_subcommand backup-auth k s
+  run_subcommand backup myapp --bucket
+  [ "$status" -ne 0 ]
+  [[ "$output" = *"missing value for --bucket"* ]]
+  run_subcommand backup-schedule "0 3 * * *" --bucket b --prefix
+  [ "$status" -ne 0 ]
+  [[ "$output" = *"missing value for --prefix"* ]]
+}

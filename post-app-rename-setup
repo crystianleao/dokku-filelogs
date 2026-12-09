@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -eo pipefail
+[[ $DOKKU_TRACE ]] && set -x
+
+PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=config
+source "$PLUGIN_ROOT/config"
+# shellcheck source=functions
+source "$PLUGIN_ROOT/functions"
+
+# apps:rename fires post-app-rename-setup, then destroys the old app
+# (post-delete, which removes its log + config dirs), then fires
+# post-app-rename. The dirs must move HERE, while the old app still
+# exists, or the history is gone before post-app-rename ever runs.
+OLD="${1:-}"
+NEW="${2:-}"
+[[ -z "$OLD" || -z "$NEW" ]] && exit 0
+if ! filelogs_is_safe_app_name "$OLD" || ! filelogs_is_safe_app_name "$NEW"; then
+  exit 0
+fi
+
+filelogs_move_app_dir "$FILELOGS_LOG_ROOT/$OLD" "$FILELOGS_LOG_ROOT/$NEW"
+filelogs_move_app_dir "$FILELOGS_CONFIG_ROOT/apps/$OLD" "$FILELOGS_CONFIG_ROOT/apps/$NEW"
